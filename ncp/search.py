@@ -143,28 +143,30 @@ def enumerate_programs(
             values.append(v)
         return True
 
-    for depth in range(limits.max_depth + 1):
+    def found(node: _Node, ri: int, complete: int) -> SearchResult:
+        prog = Program(tuple(a.canonical() for a in node.actions), ri)
+        return SearchResult(
+            found=True, program=prog,
+            final_values=[st.registers[ri] for st in node.states],
+            depth=len(node.actions), nodes_expanded=nodes,
+            verifications=verifications, complete_to_depth=complete,
+            costs=led.snapshot(),
+        )
+
+    # Goal-test the root's registers, then goal-test every child the moment
+    # it is generated (standard BFS early goal test): a program of length d
+    # is found before any node of depth d+1 is built.
+    for ri in range(len(roots[0].registers)):
+        if led.over_limit():
+            return SearchResult(found=False, nodes_expanded=nodes, verifications=verifications,
+                                limit_hit="budget", complete_to_depth=-1, costs=led.snapshot())
+        if check_register(frontier[0], ri):
+            return found(frontier[0], ri, -1)
+    complete_to = 0
+
+    for depth in range(limits.max_depth):
         next_frontier: list[_Node] = []
         for node in frontier:
-            n_regs = len(node.states[0].registers)
-            candidates = range(n_regs) if depth == 0 else [n_regs - 1]
-            for ri in candidates:
-                if led.over_limit():
-                    limit_hit = "budget"
-                    break
-                if check_register(node, ri):
-                    prog = Program(tuple(a.canonical() for a in node.actions), ri)
-                    return SearchResult(
-                        found=True, program=prog,
-                        final_values=[st.registers[ri] for st in node.states],
-                        depth=len(node.actions), nodes_expanded=nodes,
-                        verifications=verifications, complete_to_depth=depth - 1,
-                        costs=led.snapshot(),
-                    )
-            if limit_hit or depth == limits.max_depth:
-                continue
-
-            # Actions legal in every example state (same key).
             per_example = [
                 {a.key(): a for a in registry.legal_actions(st, expand_contract, led)}
                 for st in node.states
@@ -202,12 +204,18 @@ def enumerate_programs(
                 seen.add(key)
                 nodes += 1
                 bound = Action(action.op, action.normalized_operands(), None, None, action.op_id)
-                next_frontier.append(_Node(children, node.actions + [bound]))
+                child_node = _Node(children, node.actions + [bound])
+                if led.over_limit():
+                    limit_hit = "budget"
+                    break
+                if check_register(child_node, len(children[0].registers) - 1):
+                    return found(child_node, len(children[0].registers) - 1, depth)
+                next_frontier.append(child_node)
             if limit_hit:
                 break
         if limit_hit:
             break
-        complete_to = depth
+        complete_to = depth + 1
         frontier = next_frontier
         if not frontier:
             complete_to = limits.max_depth

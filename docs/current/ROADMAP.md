@@ -41,3 +41,14 @@ Milestones first, then an idea bank for people working on NCP. These ideas are u
 - **Thread safety for `NeuralOp`.** Use a lock around the trace cache, or a copy-on-write bucket map. Then make the reentrancy claim explicitly.
 - **Structured logging.** Emit one JSON line per step (trace id, action, cost, digest) so long benchmark runs are inspectable without re-running.
 - **Packaging.** Split `ncp-core` (stdlib only) from `ncp[torch]` and `ncp-bench`. The import-graph test already enforces the boundary.
+
+## Strategy (2026-12-11): runtime vs synthesis framing
+
+A proposal was made to recast NCP as a "neural computational runtime" with graph routing and evolving memory. Our assessment, checked against current literature:
+
+- **Already present:** exact operators with learned routing. Traces whose steps read earlier registers by reference already form dynamic computation graphs (DAGs). Graph routing changes scheduling, not what can be expressed, so it is an ablation, not a rewrite.
+- **Missing, and supported by research:** compositional memory, meaning library learning (DreamCoder → LILO, Stitch, AbstractBeam; 2026 work on *prospective* compression, which optimizes libraries for future tasks).
+- **Realistic intent handling:** some language model must read the intent. The current pattern (DSPy, "Compiled AI", 2026) is to use a model once at definition time and run deterministically on every call. NCP fits this pattern.
+- **The bar to beat:** v0.3.1 neural held-out-task accuracy is 16% (no feedback). PBE gets 87–91%.
+
+Order: (1) library learning from **verified** traces only, with promotion gated as in SECURITY.md; (2) the definition-time intent compiler; (3) held-out *function* transfer benchmark; (4) graph routing as an ablation.

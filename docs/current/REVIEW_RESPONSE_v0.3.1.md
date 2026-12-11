@@ -30,6 +30,7 @@ Each finding from the external review of `f8441e8`, what was wrong, what changed
 - Operator costs are input-dependent (`base + n × per-element`) and come from one function, `Registry.action_cost`, used for enumeration, execution and search.
 - `NeuralPolicy` no longer silently becomes the heuristic: without torch it raises unless `allow_fallback=True`, which sets `fallback_active`.
 - `HeuristicPolicy` had every helper defined twice.
+- The first full benchmark run showed the new search baseline failing even one-step tasks at 4x budget: it goal-tested a node only when its level was processed, so it spent the budget expanding siblings first. It now goal-tests each child when it is generated (standard BFS early goal test). The run was repeated after this fix and the committed results come from that rerun.
 - `AUDIT.md` (v0.2) recorded F2, F3 and F10 as resolved; the code did not match (F10 was not implemented; F3 summed nothing). The audit is archived under `docs/archive/2026-12-10-v0.2-audit/` with this note rather than edited.
 
 ## Not done in this milestone (deliberately)
