@@ -1,26 +1,34 @@
 """Public API: the callable neural operation primitive.
 
-``NeuralOp`` is the user-facing handle described in spec section 2::
+``NeuralOp`` is the user-facing handle::
 
     output = neural_operation(input)
 
-``__call__`` returns the accepted value directly or raises a typed
+``__call__`` returns the accepted value or raises a typed
 :class:`~ncp.errors.NcpError`.  ``try_call`` always returns a
-:class:`~ncp.result.Result`, exposing diagnostics without exceptions.
+:class:`~ncp.result.Result`.
 
-The op is *adaptive*: successful execution traces are cached and keyed by
-a fingerprint that binds the input shape to the contract, registry and
-operator versions.  On a later call the cached trace is replayed against
-the new input (adapting and expanding the earlier strategy); if replay
-fails, execution falls back to the policy loop against the remaining
-budget.
+Adaptive trace reuse
+--------------------
+Successful traces are cached under a key binding the input-shape bucket to
+the contract fingerprint, registry fingerprint and intent.  On a later call
+the cached trace is **replayed under guard**:
+
+1. the trace's binding must equal the current one (else it is evicted);
+2. every replayed step must be a legal action in the replay state -- same
+   ``op_id``, operands, preconditions and affordability -- and is executed
+   through the same executor as the policy loop (same cost, same isolation);
+3. the register the original RETURN named is verified against the contract;
+4. the commit gate applies: no SUCCESS once any limit is exceeded.
+
+A failed replay is charged to the same ledger, evicts the trace, and falls
+back to the policy loop with whatever budget remains.
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
 
-from .actions import Action, Opcode, Ref
 from .budget import Budget, Ledger
 from .contracts import Contract
 from .errors import (
@@ -29,12 +37,21 @@ from .errors import (
     ExecutionError,
     InvalidInputError,
     NcpError,
+    SecurityError,
 )
-from .registry import Registry
-from .result import Result, Status
-from .runtime import Runtime
+from .program import Program, run_program
+from .result import Provenance, Result, Status
+from .runtime import Runtime, signature
 from .trace import Trace
 from .verifier import Verifier
+
+_EXC = {
+    Status.INVALID_INPUT: InvalidInputError,
+    Status.ABSTAIN: AbstainError,
+    Status.BUDGET_EXCEEDED: BudgetExceededError,
+    Status.EXECUTION_ERROR: ExecutionError,
+    Status.SECURITY_VIOLATION: SecurityError,
+}
 
 
 class NeuralOp:
@@ -42,13 +59,15 @@ class NeuralOp:
 
     Parameters:
         runtime: the bounded execution engine.
-        intent: human-readable description of what must be accomplished.
-        contract: authoritative computational contract (schemas +
-            goal predicate).
-        budget: resource limits.
-        policy: action-selection policy.
-        verifier: independent acceptance check.
-        adaptive_cache_size: max cached traces per input-shape bucket.
+        intent: what must be accomplished (also conditions the policy).
+        contract: authoritative computational contract.
+        budget: resource limits for one call (replay + fallback share it).
+        policy: action-selection policy (defaults to ``runtime.policy``).
+        verifier: acceptance check (defaults to ``runtime.verifier``); used
+            by both the policy loop and replay.
+        adaptive_cache_size: max cached traces per bucket.
+        adaptive: disable to always run the policy loop (useful when
+            measuring the policy alone).
     """
 
     def __init__(
@@ -60,6 +79,7 @@ class NeuralOp:
         policy=None,
         verifier: Optional[Verifier] = None,
         adaptive_cache_size: int = 64,
+        adaptive: bool = True,
     ):
         self.runtime = runtime
         self.intent = intent
@@ -67,27 +87,18 @@ class NeuralOp:
         self.budget = budget or Budget()
         self.policy = policy
         self.verifier = verifier or runtime.verifier
+        self.adaptive = adaptive
         self._trace_cache: dict[str, list[Trace]] = {}
         self._cache_size = adaptive_cache_size
         self._call_count = 0
+        self.cache_stats = {"hits": 0, "replay_success": 0, "replay_failure": 0, "evicted_stale": 0}
 
     def __call__(self, x: Any) -> Any:
         result = self.try_call(x)
         if result.ok:
             return result.value
-        exc_map = {
-            Status.INVALID_INPUT: InvalidInputError,
-            Status.ABSTAIN: AbstainError,
-            Status.BUDGET_EXCEEDED: BudgetExceededError,
-            Status.EXECUTION_ERROR: ExecutionError,
-        }
-        exc_cls = exc_map.get(result.status, NcpError)
-        raise exc_cls(
-            str(result.reason),
-            reason=result.reason,
-            trace_id=result.trace_id,
-            costs=result.costs,
-        )
+        exc_cls = _EXC.get(result.status, NcpError)
+        raise exc_cls(str(result.reason), reason=result.reason, trace_id=result.trace_id, costs=result.costs)
 
     def try_call(self, x: Any) -> Result:
         """Execute ``x`` and always return a :class:`Result` (never raises)."""
@@ -97,107 +108,87 @@ class NeuralOp:
         ok, reason = self.contract.validate_input(x)
         if not ok:
             return Result(
-                Status.INVALID_INPUT,
-                reason=reason,
-                costs=ledger.snapshot(),
-                trace_id="invalid-input",
+                Status.INVALID_INPUT, reason=reason, costs=ledger.snapshot(),
+                trace_id="invalid-input", provenance=Provenance.NONE,
             )
 
-        sig = self._signature(x)
-
-        # Adaptive path: replay the best matching cached trace.
-        cached = self._select_cached_trace(sig, x)
-        if cached is not None:
-            result = self._replay_trace(cached, x, ledger)
-            if result.ok:
-                return result
-            # Fall through to the adaptive policy loop; the failed fast
-            # path is charged to the same original budget.
+        sig = signature(x, self.contract.input_type)
+        replay_diag: dict = {}
+        if self.adaptive:
+            cached = self._select_cached_trace(sig)
+            if cached is not None:
+                self.cache_stats["hits"] += 1
+                replay_diag["replay_attempted"] = True
+                result = self._replay_trace(cached, x, ledger)
+                if result.ok:
+                    self.cache_stats["replay_success"] += 1
+                    return result
+                self.cache_stats["replay_failure"] += 1
+                replay_diag["replay_failure"] = result.reason
+                self._evict(sig, cached)
+                if result.status in (Status.BUDGET_EXCEEDED, Status.SECURITY_VIOLATION):
+                    result.diagnostics.update(replay_diag)
+                    return result
 
         result = self.runtime.run(
-            x, self.intent, self.contract, self.budget, self.policy, meter=ledger
+            x, self.intent, self.contract, policy=self.policy, meter=ledger, verifier=self.verifier
         )
-
-        if result.ok and result.trace is not None:
+        result.diagnostics.update(replay_diag)
+        if result.ok and result.trace is not None and self.adaptive:
             self._cache_trace(sig, result.trace)
         return result
 
-    # -- adaptive trace cache (fingerprinted) -------------------------
+    # -- adaptive trace cache -----------------------------------------
+
+    def _binding(self) -> dict:
+        return self.runtime.binding(self.contract, self.intent)
 
     def _cache_key(self, sig: str) -> str:
-        """Bind the trace cache to contract, registry and operator versions
-        so stale traces are invalidated when capabilities change."""
-        return "|".join(
-            [
-                sig,
-                f"contract={self.contract.fingerprint()}",
-                f"registry={self.runtime.registry.fingerprint()}",
-            ]
-        )
+        b = self._binding()
+        return f"{sig}|contract={b['contract']}|registry={b['registry']}|intent={b['intent']}"
 
-    def _signature(self, x: Any) -> str:
-        from .runtime import _signature
-
-        return _signature(x, self.contract.input_type)
-
-    def _select_cached_trace(self, sig: str, x: Any) -> Optional[Trace]:
-        candidates = self._trace_cache.get(self._cache_key(sig))
-        if not candidates:
+    def _select_cached_trace(self, sig: str) -> Optional[Trace]:
+        bucket = self._trace_cache.get(self._cache_key(sig))
+        if not bucket:
             return None
-        # Return the most recently cached successful trace.
-        return candidates[0]
+        return bucket[-1]  # most recently cached
 
     def _cache_trace(self, sig: str, trace: Trace) -> None:
-        key = self._cache_key(sig)
-        bucket = self._trace_cache.setdefault(key, [])
+        bucket = self._trace_cache.setdefault(self._cache_key(sig), [])
+        if any(t.program() == trace.program() for t in bucket):
+            return
         if len(bucket) >= self._cache_size:
             bucket.pop(0)
         bucket.append(trace)
 
-    def _replay_trace(self, trace: Trace, x: Any, ledger: Ledger) -> Result:
-        """Replay a cached trace against a (possibly new) input."""
-        state = self.runtime._initialize_state(
-            x, self.intent, self.contract, ledger, trace.trace_id
-        )
-        for action in trace.actions:
-            if not ledger.can_continue():
-                return Result(
-                    Status.BUDGET_EXCEEDED,
-                    reason="budget exhausted during trace replay",
-                    costs=ledger.snapshot(),
-                    trace_id=trace.trace_id,
-                )
-            ledger.charge_step()
-            try:
-                result = self.runtime._execute_action(action, state, ledger)
-            except Exception as exc:  # pragma: no cover - defensive
-                return Result(
-                    Status.EXECUTION_ERROR,
-                    reason=f"trace replay failed: {exc!r}",
-                    costs=ledger.snapshot(),
-                    trace_id=trace.trace_id,
-                )
-            state.write_register(result)
-            ledger.track_memory(result)
-            state.observe(action.op.value, action.operands, result)
+    def _evict(self, sig: str, trace: Trace) -> None:
+        bucket = self._trace_cache.get(self._cache_key(sig), [])
+        if trace in bucket:
+            bucket.remove(trace)
 
-        final = state.registers[-1] if state.registers else None
-        # Meter final verification uniformly.
-        ledger.charge_verification(Runtime.VERIFICATION_COST)
-        outcome = self.verifier.verify(x, final, self.contract)
-        if outcome.accepted:
-            return Result(
-                Status.SUCCESS,
-                value=final,
-                costs=ledger.snapshot(),
-                trace_id=trace.trace_id,
-            )
-        return Result(
-            Status.EXECUTION_ERROR,
-            reason=f"replayed trace rejected: {outcome.reason}",
-            costs=ledger.snapshot(),
-            trace_id=trace.trace_id,
+    def clear_cache(self) -> None:
+        self._trace_cache.clear()
+
+    def _replay_trace(self, trace: Trace, x: Any, ledger: Ledger) -> Result:
+        """Replay ``trace`` on ``x`` under guard (see module docstring)."""
+        if trace.binding != self._binding():
+            self.cache_stats["evicted_stale"] += 1
+            return Result(Status.EXECUTION_ERROR, reason="stale trace: binding changed",
+                          costs=ledger.snapshot(), trace_id=trace.trace_id,
+                          provenance=Provenance.REPLAY)
+        try:
+            program = Program.from_trace(trace)
+        except ValueError as exc:
+            return Result(Status.EXECUTION_ERROR, reason=str(exc), costs=ledger.snapshot(),
+                          trace_id=trace.trace_id, provenance=Provenance.REPLAY)
+        result = run_program(
+            self.runtime, program, x, self.contract, intent=self.intent, ledger=ledger,
+            verifier=self.verifier, trace_id=trace.trace_id,
         )
+        if result.ok:
+            result.reason = "replayed trace accepted"
+            result.diagnostics["replay_attempted"] = True
+        return result
 
     @property
     def call_count(self) -> int:

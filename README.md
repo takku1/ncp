@@ -1,45 +1,35 @@
 # NCP — Neural Computational Programming
 
-A testable Python library for **intent-conditioned, bounded execution inside
-ordinary programs**.
+A Python library for **intent-conditioned, bounded execution inside ordinary programs**:
 
-> Research specification · v0.1 · Proposed design. See `ncp-v0.1.html` for the
-> full research spec. All APIs, thresholds and traces are proposed; this is a
-> reference implementation of the deterministic VM (M0) plus a heuristic
-> baseline and an optional PyTorch policy stub.
+```python
+value = positive_sum([-2, 4, 0, 7])   # a neural operation, called like a function
+```
 
-## Core idea
+A policy picks executable operations one at a time, observes each intermediate result, and decides what to do next. Execution happens inside an explicit **contract** (types plus an acceptance check) and **budget** (steps, work, wall time, memory, policy calls). The contract decides whether a value is accepted, never the policy. Unlike a coding agent, NCP never writes a program up front.
 
-A neural call receives runtime inputs and an intent, determines what
-computation to perform, executes it within a contract and budget, and returns a
-value to the calling program. Unlike an AI coding agent, NCP does not generate
-a complete program up front. The policy selects executable operations
-incrementally, observes their results, and decides what to do next.
-
-Conceptual syntax | Python equivalent
------------------ | -----------------
-`f(x)` | ordinary Python call
-`f?(x)` | `NeuralOp(x)` — adaptive execution
-`f~(x)` | `f.distribution(x)` — extension (not yet implemented)
+> **Status: v0.3.1, research prototype.** The execution engine, evaluator and baselines are implemented and tested (142 tests). A behaviour-cloned neural policy exists and is benchmarked, but **no advantage over ordinary program synthesis has been shown**. Current state: [`docs/STATUS.md`](docs/STATUS.md). Measured results: [`docs/current/benchmarks/RESULTS.md`](docs/current/benchmarks/RESULTS.md).
 
 ## Install
 
 ```bash
-pip install -e .                # core, standard library only
-pip install -e ".[dev]"         # add pytest
-pip install torch               # optional, for the neural policy
+pip install -e .            # core: standard library only
+pip install -e ".[dev]"     # + pytest
+pip install -e ".[torch]"   # + PyTorch, for NeuralPolicy and training
 ```
+
+Requires Python ≥ 3.11.
 
 ## Quick start
 
 ```python
-from ncp import Runtime, Contract, Budget, NeuralOp
+from ncp import Budget, Contract, NeuralOp, Registry, Runtime
+from ncp.actions import Opcode
 from ncp.ops import register_all
 from ncp.policies import HeuristicPolicy
 
 registry = Registry()
 register_all(registry)
-
 rt = Runtime(registry=registry, policy=HeuristicPolicy())
 
 positive_sum = NeuralOp(
@@ -49,84 +39,65 @@ positive_sum = NeuralOp(
         input_type=list[int],
         output_type=int,
         check=lambda x, y: y == sum(v for v in x if v > 0),
+        allowed_ops=frozenset({Opcode.FILTER, Opcode.REDUCE, Opcode.RETURN, Opcode.ABSTAIN}),
     ),
-    budget=Budget(steps=16, wall_ms=100, work_units=10000),
+    budget=Budget(steps=16, wall_ms=100, work_units=10_000),
 )
 
-value = positive_sum([-2, 4, 0, 7])   # -> 11 (or raises a typed error)
-report = positive_sum.try_call([-2, 4, 0, 7])  # -> Result, never raises
+positive_sum([-2, 4, 0, 7])          # -> 11, or raises a typed NcpError
+r = positive_sum.try_call([5, -1])   # -> Result; never raises
+r.status, r.value, r.costs, r.provenance, r.trace.actions
 ```
 
-`__call__` returns the accepted value directly or raises a typed
-`ncp.errors.NcpError` (`InvalidInputError`, `AbstainError`,
-`BudgetExceededError`, `ExecutionError`). `try_call` always returns a
-`ncp.result.Result` with status, value, reason, costs and a trace id — useful
-for expected resolution failures without exceptions.
+`__call__` raises `InvalidInputError`, `AbstainError`, `BudgetExceededError`, `ExecutionError` or `SecurityError`. `try_call` returns a `Result` with the status, value, reason, costs, trace and provenance (`policy` or `replay`).
 
-## Package layout
+## Guarantees (each pinned by tests)
 
-```
-ncp/
-  __init__.py       # Runtime, NeuralOp, Contract, Budget, Result
-  contracts.py      # schemas, predicates, validation
-  budget.py         # limits, reservations, ledger
-  state.py          # typed registers and observations
-  actions.py        # opcode and operand definitions
-  registry.py       # operator registration and legal actions
-  runtime.py        # bounded execution loop (+ NeuralOp)
-  worker.py         # watchdog and process isolation
-  trace.py          # reproducible event log
-  policies/
-    heuristic.py    # deterministic baseline
-    neural.py       # optional PyTorch controller
-  ops/
-    lists.py        # FILTER, MAP, REDUCE, SORT, UNIQUE
-    arithmetic.py   # ADD, SUB, MUL, COMPARE, SELECT
-  uncertainty.py    # later: bounded beam execution
-  library.py        # later: composite operators
-tests/              # pytest suite
-benchmarks/         # later: evaluation harness
+- **No over-budget commit.** One commit gate (`Ledger.commit_allowed`) on every success path: policy loop, verification, cached replay, programs, search. Spending exactly the budget is allowed. Exceeding it never commits.
+- **The operator you chose is the operator that runs.** Every legal action names an exact `op_id`.
+- **Operators and policies can't touch live state.** They get snapshots and deep copies. Register digests are checked around every operator call (`TRUSTED`), or operands are deep-copied (`UNTRUSTED`). The caller's input is never mutated.
+- **Fail-closed contracts.** An unsupported type annotation is a configuration error, not a silent pass. Fingerprints are process-stable.
+- **Guarded adaptive reuse.** Cached traces are bound to the contract, registry and intent. Replay re-checks every step's legality, re-verifies the result, and falls back on the same budget.
+
+## Benchmarks
+
+```bash
+python -m benchmarks run --trials 25 --seed 0 --out docs/current/benchmarks
 ```
 
-## Design highlights
+21 tasks in four categories: primitive, compositional, conditional, unsupported. Each runs under three feedback conditions:
 
-- **Contract is authoritative**: input/output schemas, a goal predicate,
-  allowed operations and an applicability domain. The policy may only select
-  actions; the contract decides whether a produced value is acceptable.
-- **Bounded budget**: an immutable `Budget` plus a mutable per-call `Ledger`
-  meters steps, wall time, work units, memory and policy calls. No over-budget
-  result ever commits.
-- **Typed registers**: only the runtime mutates registers; operands are typed
-  references, not arbitrary lambdas or Python tokens emitted by the policy.
-- **Deterministic default**: greedy policy selection is the reproducible
-  default; seeded sampling is experimental.
-- **Adaptive trace cache**: successful execution traces are keyed by input
-  shape and replayed on later calls, so a first call "builds out" a strategy
-  and later calls adapt and expand it (a lightweight form of the spec's
-  crystallization, M4).
-- **No sandbox escapes**: initial operators are pure — no network, filesystem,
-  subprocess, imports or `eval` exposed to the policy. A `ProcessWorker` can
-  run a call in an isolated process for a hard wall-clock watchdog.
+- `oracle`: RETURN is checked against the reference (oracle-assisted, labelled as such).
+- `property`: an independent checker.
+- `none`: type-only. No correctness feedback, so it measures independent discovery.
 
-## Roadmap (per spec sections 04–06)
+Six solvers share one registry and budget: heuristic, random, matched-budget search, 4×-budget search, programming-by-example, and a behaviour-cloned neural policy with four held-out tasks. Expressibility is decided by evaluator-side witness search, not by type checks.
 
-- M1: neural dispatch — train a controller on bounded enumerative traces.
-- M2: adaptive feedback — controller observes intermediate results.
-- M3: uncertainty — bounded beam execution with provenance.
-- M4: crystallization — safe composite-operator reuse.
+## Layout
+
+```
+ncp/            core library (stdlib only; torch optional in policies/neural.py)
+  executor.py   the single definition of executing a step
+  runtime.py    bounded policy loop      program.py  guarded straight-line programs
+  search.py     enumerative search       training.py demonstrations + behaviour cloning
+  ...           see docs/current/ARCHITECTURE.md
+benchmarks/     tasks, domains, solvers, metrics, suite, CLI (python -m benchmarks)
+tests/          pytest suite (python -m pytest)
+docs/           STATUS.md, current/ (architecture, roadmap, proposal, results), archive/
+```
 
 ## Tests
 
 ```bash
-python -m pytest tests
+python -m pytest            # from the repo root
 ```
 
-Run from the repo root. The core uses only the standard library; `torch` is
-optional and only required for the neural policy.
+## Documentation
 
-## Status
-
-This is a research reference implementation (v0.1). It is not benchmarked, and
-no trained policy or measured action probabilities exist yet. If the adaptive
-policy does not outperform matched alternatives, the library remains an
-interface experiment rather than a claim of a new execution paradigm.
+- [`docs/STATUS.md`](docs/STATUS.md): project state
+- [`docs/current/ARCHITECTURE.md`](docs/current/ARCHITECTURE.md): design, invariants, information boundaries
+- [`docs/current/REVIEW_RESPONSE_v0.3.1.md`](docs/current/REVIEW_RESPONSE_v0.3.1.md): each review finding → fix → test
+- [`docs/current/NEURAL_TRAINING_PROPOSAL.md`](docs/current/NEURAL_TRAINING_PROPOSAL.md): the next milestone, with kill criteria
+- [`docs/current/ROADMAP.md`](docs/current/ROADMAP.md): milestones and research ideas
+- [`docs/current/KNOWN_LIMITATIONS.md`](docs/current/KNOWN_LIMITATIONS.md)
+- [`docs/current/spec/ncp-v0.1.html`](docs/current/spec/ncp-v0.1.html): the original research spec

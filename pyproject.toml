@@ -4,18 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ncp"
-version = "0.1.0"
-description = "Neural Computational Programming — intent-conditioned, bounded execution for Python"
+version = "0.3.1"
+description = "Neural Computational Programming: intent-conditioned, bounded execution for Python"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "NCP" }]
-license = { text = "Proprietary · research prototype" }
+license = { text = "Proprietary research prototype" }
 keywords = ["neural", "program-synthesis", "bounded-execution", "adaptive"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 torch = ["torch>=2.0"]
 
+[tool.setuptools.packages.find]
+include = ["ncp*", "benchmarks*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"
+markers = ["slow: long-running integration tests"]

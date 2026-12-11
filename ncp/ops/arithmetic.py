@@ -48,7 +48,7 @@ def register_all(registry: Registry) -> None:
     registry.register(
         Operator(
             op_id="arith.add",
-            version="0.2",
+            version="0.3",
             opcode=Opcode.ADD,
             input_types=(int, int),
             output_type=int,
@@ -60,7 +60,7 @@ def register_all(registry: Registry) -> None:
     registry.register(
         Operator(
             op_id="arith.sub",
-            version="0.2",
+            version="0.3",
             opcode=Opcode.SUB,
             input_types=(int, int),
             output_type=int,
@@ -72,7 +72,7 @@ def register_all(registry: Registry) -> None:
     registry.register(
         Operator(
             op_id="arith.mul",
-            version="0.2",
+            version="0.3",
             opcode=Opcode.MUL,
             input_types=(int, int),
             output_type=int,
@@ -84,7 +84,7 @@ def register_all(registry: Registry) -> None:
     registry.register(
         Operator(
             op_id="arith.compare",
-            version="0.2",
+            version="0.3",
             opcode=Opcode.COMPARE,
             input_types=(Any, Any),
             output_type=bool,
@@ -95,7 +95,7 @@ def register_all(registry: Registry) -> None:
     registry.register(
         Operator(
             op_id="arith.select",
-            version="0.2",
+            version="0.3",
             opcode=Opcode.SELECT,
             input_types=(bool, Any, Any),
             output_type=Any,

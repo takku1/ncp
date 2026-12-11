@@ -91,7 +91,7 @@ def test_neural_policy_empty_legal_returns_none():
     assert pol.select(_state([1]), [], Ledger(Budget())) is None
 
 
-def test_neural_train_step_not_implemented():
+def test_neural_train_step_rejects_empty_batch():
     pol = NeuralPolicy()
-    with pytest.raises(NotImplementedError):
-        pol.train_step()
+    with pytest.raises(ValueError):
+        pol.train_step([])

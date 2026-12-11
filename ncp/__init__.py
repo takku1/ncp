@@ -1,21 +1,17 @@
-"""NCP — Neural Computational Programming.
+"""NCP -- Neural Computational Programming.
 
-A modular, testable Python library for **intent-conditioned, bounded
-execution inside ordinary programs**.  See ``ncp-v0.1.html`` (v0.1) and
-the v0.2 engineering spec for the design.
-
-Core capability (spec section 4)::
+Intent-conditioned, bounded execution inside ordinary Python programs::
 
     output = neural_operation(input)
 
-The computational behavior is determined at runtime through learned
-instruction selection, intermediate execution feedback, and explicit
-computational contracts.  The caller specifies what must be accomplished;
-NCP determines how.
+A policy selects executable operations one at a time, observes their
+results, and decides what to do next, inside an explicit contract and
+budget.  The contract (not the policy) decides whether a value is accepted.
 
-Public API (spec section 2)::
+Quick start::
 
-    from ncp import Runtime, Contract, Budget, NeuralOp
+    from ncp import Runtime, Registry, Contract, Budget, NeuralOp
+    from ncp.actions import Opcode
     from ncp.ops import register_all
     from ncp.policies import HeuristicPolicy
 
@@ -32,7 +28,7 @@ Public API (spec section 2)::
             check=lambda x, y: y == sum(v for v in x if v > 0),
             allowed_ops=frozenset({Opcode.FILTER, Opcode.REDUCE, Opcode.RETURN, Opcode.ABSTAIN}),
         ),
-        budget=Budget(steps=16, wall_ms=100, work_units=10000),
+        budget=Budget(steps=16, wall_ms=100, work_units=10_000),
     )
 
     value = positive_sum([-2, 4, 0, 7])            # -> 11 (or raises)
@@ -41,7 +37,7 @@ Public API (spec section 2)::
 
 from .api import NeuralOp
 from .budget import Budget, Ledger
-from .contracts import Contract, validate_type, SOUND, PARTIAL, HEURISTIC
+from .contracts import Contract, validate_type, is_supported_annotation, SOUND, PARTIAL, HEURISTIC
 from .errors import (
     NcpError,
     AbstainError,
@@ -52,15 +48,15 @@ from .errors import (
     SecurityError,
     ConfigurationError,
 )
+from .program import Program, run_program
 from .registry import Registry, Operator
-from .result import Result, Status
+from .result import Provenance, Result, Status
 from .runtime import Runtime
-from .state import WorkingState, ReadOnlyState
+from .state import IsolationMode, WorkingState, ReadOnlyState
 from .trace import Trace, Event
-from .verifier import ContractVerifier, Verifier, VerificationOutcome
+from .verifier import ContractVerifier, CountingVerifier, Verifier, VerificationOutcome
 
 __all__ = [
-    # Public API
     "Runtime",
     "NeuralOp",
     "Contract",
@@ -68,21 +64,25 @@ __all__ = [
     "Ledger",
     "Result",
     "Status",
+    "Provenance",
     "Registry",
     "Operator",
+    "Program",
+    "run_program",
+    "IsolationMode",
     "WorkingState",
     "ReadOnlyState",
     "Trace",
     "Event",
     "ContractVerifier",
+    "CountingVerifier",
     "Verifier",
     "VerificationOutcome",
-    # Validation / typing
     "validate_type",
+    "is_supported_annotation",
     "SOUND",
     "PARTIAL",
     "HEURISTIC",
-    # Errors
     "NcpError",
     "AbstainError",
     "BudgetExceededError",
@@ -93,4 +93,4 @@ __all__ = [
     "ConfigurationError",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.1"

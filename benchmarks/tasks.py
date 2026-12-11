@@ -1,62 +1,57 @@
-"""Task specification system for NCP benchmark tasks.
+"""Task specifications for NCP benchmarks.
 
-A :class:`TaskSpec` defines a computational task by combining a reference
-implementation (ground truth), an explicit input domain, an output schema,
-an intent string, and the set of admissible operators.
+A :class:`TaskSpec` couples a reference implementation (ground truth,
+evaluator-side only) with an explicit input domain, output schema, intent,
+admissible opcodes and -- optionally -- an *independent* property check
+that verifies an output without computing the answer.
 
-The reference implementation defines expected behavior for evaluation.
-The runtime contract is derived from the task spec but kept separate:
-the evaluator may execute the reference; NCP may only access the
-information explicitly permitted by the experimental condition.
+The contract a runtime sees depends on the experimental
+:class:`FeedbackCondition`:
 
-Usage::
-
-    @benchmark.task(
-        domain=ListDomain(
-            element=IntegerDomain(-100, 100),
-            min_length=0,
-            max_length=128,
-        ),
-        intent="Sum strictly positive integers",
-        operators=["FILTER", "REDUCE", "RETURN"],
-    )
-    def positive_sum(values: list[int]) -> int:
-        return sum(x for x in values if x > 0)
-
-The decorated function is the reference implementation.  ``task_spec``
-returns a :class:`TaskSpec` that can be used to build contracts, generate
-inputs, and run evaluations.
+* ``ORACLE``   -- the check compares against the reference output.  Every
+  verifier call is oracle access; results are labelled oracle-assisted.
+* ``PROPERTY`` -- the task's independent ``property_check`` (e.g. "output is
+  a sorted permutation of the input").  Not oracle access, but only as
+  strong as the property.
+* ``NONE``     -- type-only acceptance.  The runtime gets no correctness
+  feedback; the first well-typed RETURN commits.  Correctness is judged
+  afterwards by the evaluator.  This is the condition that measures
+  independent discovery.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Callable, Optional, get_type_hints
 import hashlib
 import inspect
 
-from ..ncp.actions import Opcode
-from ..ncp.contracts import Contract
-from ..ncp.domains import Domain  # noqa: F401  (re-exported for convenience)
+from ncp.actions import Opcode
+from ncp.contracts import HEURISTIC, PARTIAL, SOUND, Contract
+
+from .domains import BooleanDomain, Domain, IntegerDomain, ListDomain, TupleDomain
+
+
+class FeedbackCondition(Enum):
+    ORACLE = "oracle"
+    PROPERTY = "property"
+    NONE = "none"
+
+
+class TaskCategory(Enum):
+    PRIMITIVE = "primitive"            # one operator + RETURN
+    COMPOSITIONAL = "compositional"    # a chain of operators
+    CONDITIONAL = "conditional"        # data-dependent choice (COMPARE/SELECT)
+    UNSUPPORTED = "unsupported"        # not expressible with the instruction set
+
+
+def _accept_well_typed(x: Any, y: Any) -> bool:
+    return True
 
 
 @dataclass(frozen=True)
 class TaskSpec:
-    """Specification of a computational task.
-
-    Attributes:
-        name: human-readable task name.
-        reference: ground-truth implementation (evaluator-side only).
-        input_domain: explicit input domain for generation.
-        output_schema: expected output type annotation.
-        intent: natural-language description of the task.
-        operators: frozenset of admissible opcodes.
-        version: task specification version.
-        complexity_level: progressive complexity level (L0-L8).
-        task_family: family name (A-G) for grouping related tasks.
-        description: optional detailed description.
-    """
-
     name: str
     reference: Callable[[Any], Any]
     input_domain: Domain
@@ -64,69 +59,74 @@ class TaskSpec:
     intent: str
     operators: frozenset
     version: str = "0.1"
-    complexity_level: str = "L0"
-    task_family: str = "A"
+    category: TaskCategory = TaskCategory.PRIMITIVE
+    property_check: Optional[Callable[[Any, Any], bool]] = None
     description: str = ""
+    expressible_hint: Optional[bool] = None   # documentation only; never used for scoring
 
-    def contract(self) -> Contract:
-        """Build an :class:`~ncp.contracts.Contract` from this task spec.
-
-        The contract's goal predicate checks that the candidate output
-        equals the reference output.  This is evaluator-side information:
-        the runtime verifier receives a *separate* contract that does not
-        call the reference (see :mod:`benchmarks.evaluator`).
-        """
+    def contract(self, condition: FeedbackCondition = FeedbackCondition.ORACLE) -> Contract:
+        """The runtime contract for ``condition``."""
+        input_type = self.input_annotation()
+        ops = frozenset(self.operators) | {Opcode.RETURN, Opcode.ABSTAIN}
+        if condition is FeedbackCondition.ORACLE:
+            ref = self.reference
+            return Contract(
+                input_type=input_type, output_type=self.output_schema,
+                check=lambda x, y, _ref=ref: y == _ref(x), allowed_ops=ops,
+                version=self.version, semantic_id=f"task:{self.name}:oracle:{self.version}",
+                validation_level=SOUND,
+            )
+        if condition is FeedbackCondition.PROPERTY:
+            if self.property_check is None:
+                raise ValueError(f"task {self.name!r} has no property check")
+            return Contract(
+                input_type=input_type, output_type=self.output_schema,
+                check=self.property_check, allowed_ops=ops, version=self.version,
+                semantic_id=f"task:{self.name}:property:{self.version}",
+                validation_level=PARTIAL,
+            )
         return Contract(
-            input_type=self._annotation_for(self.input_domain),
-            output_type=self.output_schema,
-            check=lambda x, y: y == self.reference(x),
-            allowed_ops=self.operators,
-            version=self.version,
+            input_type=input_type, output_type=self.output_schema,
+            check=_accept_well_typed, allowed_ops=ops, version=self.version,
+            semantic_id=f"task:{self.name}:none:{self.version}", validation_level=HEURISTIC,
         )
 
+    def input_annotation(self) -> Any:
+        return annotation_for(self.input_domain)
+
     def fingerprint(self) -> str:
-        """Stable fingerprint of the task specification."""
         parts = [
-            "task",
-            self.name,
-            self.version,
-            self.intent,
-            str(self.output_schema),
-            str(sorted(o.value for o in self.operators)),
-            self.complexity_level,
-            self.task_family,
-            self.input_domain.config() and str(self.input_domain.config()),
+            "task", self.name, self.version, self.intent, str(self.output_schema),
+            str(sorted(o.value for o in self.operators)), self.category.value,
+            str(self.input_domain.config()),
         ]
         return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
-    @staticmethod
-    def _annotation_for(domain: Domain) -> Any:
-        """Best-effort type annotation from a domain (for contract schema)."""
-        from .domains import ListDomain, IntegerDomain
 
-        if isinstance(domain, ListDomain):
-            if isinstance(domain.element, IntegerDomain):
-                return list[int]
-            return list
-        if isinstance(domain, IntegerDomain):
-            return int
-        return Any
-
-
-# -- task registry ------------------------------------------------------
+def annotation_for(domain: Domain) -> Any:
+    """Type annotation implied by a domain (used for the contract schema)."""
+    if isinstance(domain, ListDomain):
+        inner = annotation_for(domain.element)
+        return list[inner] if inner is not Any else list
+    if isinstance(domain, IntegerDomain):
+        return int
+    if isinstance(domain, BooleanDomain):
+        return bool
+    if isinstance(domain, TupleDomain):
+        return tuple[tuple(annotation_for(d) for d in domain.elements)]
+    base = getattr(domain, "base", None)
+    if base is not None:
+        return annotation_for(base)
+    return Any
 
 
 class TaskRegistry:
-    """Registry of named task specifications.
-
-    Tasks can be looked up by name or filtered by family / complexity
-    level for building benchmark suites.
-    """
-
     def __init__(self):
         self._tasks: dict[str, TaskSpec] = {}
 
     def register(self, spec: TaskSpec) -> None:
+        if spec.name in self._tasks:
+            raise ValueError(f"task {spec.name!r} already registered")
         self._tasks[spec.name] = spec
 
     def get(self, name: str) -> Optional[TaskSpec]:
@@ -135,86 +135,8 @@ class TaskRegistry:
     def all(self) -> list[TaskSpec]:
         return list(self._tasks.values())
 
-    def by_family(self, family: str) -> list[TaskSpec]:
-        return [t for t in self._tasks.values() if t.task_family == family]
-
-    def by_level(self, level: str) -> list[TaskSpec]:
-        return [t for t in self._tasks.values() if t.complexity_level == level]
-
-
-# Global task registry (default namespace).
-task_registry = TaskRegistry()
-
-
-# -- decorator ----------------------------------------------------------
-
-
-def task(
-    *,
-    domain: Domain,
-    intent: str,
-    operators: list | frozenset,
-    name: Optional[str] = None,
-    output_schema: Any = None,
-    version: str = "0.1",
-    complexity_level: str = "L0",
-    task_family: str = "A",
-    description: str = "",
-    register: bool = True,
-):
-    """Decorator: mark a function as an NCP benchmark task reference.
-
-    The decorated function becomes the reference implementation
-    (ground truth).  A :class:`TaskSpec` is returned and optionally
-    registered in the global task registry.
-
-    Example::
-
-        @task(
-            domain=ListDomain(element=IntegerDomain(-100, 100)),
-            intent="Sum strictly positive integers",
-            operators=["FILTER", "REDUCE", "RETURN"],
-        )
-        def positive_sum(values: list[int]) -> int:
-            return sum(x for x in values if x > 0)
-
-    Parameters:
-        domain: explicit input domain (required — annotations are insufficient).
-        intent: natural-language description of what must be computed.
-        operators: admissible opcodes for the NCP runtime.
-        name: task name (defaults to the function name).
-        output_schema: expected output type (defaults to the function's
-            return annotation).
-        version: task specification version.
-        complexity_level: progressive complexity level (L0-L8).
-        task_family: family name (A-G).
-        description: optional detailed description.
-        register: whether to register in the global task registry.
-    """
-
-    def decorator(fn: Callable[[Any], Any]) -> TaskSpec:
-        spec_name = name or fn.__name__
-        out_schema = output_schema
-        if out_schema is None:
-            sig = inspect.signature(fn)
-            out_schema = sig.return_annotation if sig.return_annotation is not sig.empty else Any
-        spec = TaskSpec(
-            name=spec_name,
-            reference=fn,
-            input_domain=domain,
-            output_schema=out_schema,
-            intent=intent,
-            operators=frozenset(operators),
-            version=version,
-            complexity_level=complexity_level,
-            task_family=task_family,
-            description=description,
-        )
-        if register:
-            task_registry.register(spec)
-        return spec
-
-    return decorator
+    def by_category(self, category: TaskCategory) -> list[TaskSpec]:
+        return [t for t in self._tasks.values() if t.category is category]
 
 
 def make_task(
@@ -223,27 +145,41 @@ def make_task(
     reference: Callable[[Any], Any],
     domain: Domain,
     intent: str,
-    operators: list | frozenset,
+    operators,
     output_schema: Any = None,
+    category: TaskCategory = TaskCategory.PRIMITIVE,
+    property_check: Optional[Callable[[Any, Any], bool]] = None,
     version: str = "0.1",
-    complexity_level: str = "L0",
-    task_family: str = "A",
     description: str = "",
-    register: bool = True,
+    expressible_hint: Optional[bool] = None,
+    registry: Optional[TaskRegistry] = None,
 ) -> TaskSpec:
-    """Programmatic task construction (alternative to the decorator)."""
+    if output_schema is None:
+        try:
+            output_schema = get_type_hints(reference).get("return", Any)
+        except Exception:
+            sig = inspect.signature(reference)
+            output_schema = sig.return_annotation if sig.return_annotation is not sig.empty else Any
     spec = TaskSpec(
-        name=name,
-        reference=reference,
-        input_domain=domain,
-        output_schema=output_schema or Any,
-        intent=intent,
-        operators=frozenset(operators),
-        version=version,
-        complexity_level=complexity_level,
-        task_family=task_family,
-        description=description,
+        name=name, reference=reference, input_domain=domain, output_schema=output_schema,
+        intent=intent, operators=frozenset(_opcode(o) for o in operators), version=version,
+        category=category, property_check=property_check, description=description,
+        expressible_hint=expressible_hint,
     )
-    if register:
-        task_registry.register(spec)
+    if registry is not None:
+        registry.register(spec)
     return spec
+
+
+def task(*, domain: Domain, intent: str, operators, registry: Optional[TaskRegistry] = None, **kw):
+    """Decorator form of :func:`make_task`; the function is the reference."""
+
+    def decorator(fn: Callable[[Any], Any]) -> TaskSpec:
+        return make_task(name=kw.pop("name", fn.__name__), reference=fn, domain=domain,
+                         intent=intent, operators=operators, registry=registry, **kw)
+
+    return decorator
+
+
+def _opcode(o) -> Opcode:
+    return o if isinstance(o, Opcode) else Opcode[str(o).upper()]

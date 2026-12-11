@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ..actions import Action, Opcode, Ref, Lit
+from ..actions import Action, Opcode, Ref, normalize_operand
 from ..budget import Ledger
 from ..contracts import validate_type
 from ..state import WorkingState
@@ -104,8 +104,8 @@ class HeuristicPolicy(Policy):
 
 
 def _reduce_register_index(a: Action) -> int:
-    operand = a.operands[0] if a.operands else None
-    return operand.index if isinstance(operand, Ref) else int(operand)
+    operand = normalize_operand(a.operands[0]) if a.operands else None
+    return operand.index if isinstance(operand, Ref) else -1
 
 
 def _is_reduce_on_derived_list(a: Action) -> bool:
@@ -140,37 +140,10 @@ def _is_filter_on_list(a: Action) -> bool:
 
 
 def _type_matches_output(a: Action, state: WorkingState, output_type: Any) -> bool:
-    operand = a.operands[0] if a.operands else None
-    index = operand.index if isinstance(operand, Ref) else int(operand)
-    try:
-        value = state.register_value(index)
-    except (IndexError, TypeError, AttributeError):
+    operand = normalize_operand(a.operands[0]) if a.operands else None
+    if not isinstance(operand, Ref):
         return False
-    if index in getattr(state, "failed_returns", set()):
-        return False
-    return validate_type(value, output_type)
-
-
-def _is_scalar(t: Any) -> bool:
-    if t is None:
-        return False
-    origin = getattr(t, "__origin__", None)
-    if origin is list:
-        return False
-    return str(t) not in ("list", "typing.List")
-
-
-def _is_reduce_on_list(a: Action) -> bool:
-    return a.op is Opcode.REDUCE and len(a.operands) >= 1
-
-
-def _is_filter_on_list(a: Action) -> bool:
-    return a.op is Opcode.FILTER and len(a.operands) >= 1
-
-
-def _type_matches_output(a: Action, state: WorkingState, output_type: Any) -> bool:
-    operand = a.operands[0] if a.operands else None
-    index = operand.index if isinstance(operand, Ref) else int(operand)
+    index = operand.index
     try:
         value = state.register_value(index)
     except (IndexError, TypeError, AttributeError):

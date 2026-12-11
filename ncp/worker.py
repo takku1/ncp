@@ -1,55 +1,40 @@
 """Watchdog-controlled worker process for hard wall-time enforcement.
 
-Python thread timeouts alone cannot terminate arbitrary computation, so
-a :class:`NCP` call that requires a hard ``wall_ms`` limit is run in a
-separate process and terminated by the watchdog if it overruns.
+Python cannot pre-empt arbitrary in-process computation, so the in-process
+runtime enforces ``wall_ms`` cooperatively (checked between steps and at the
+commit gate).  When a *hard* wall-clock boundary is required, run the call in
+a separate process with :class:`ProcessWorker`; the watchdog terminates it on
+overrun.
 
-For the common in-process case (tests, deterministic VM) use
-:func:`run_in_process`; use :class:`ProcessWorker` when a hard wall-clock
-boundary is required.
+Everything sent to the worker must be picklable: operator implementations,
+cost functions, contract checks and the policy must be module-level
+callables.  This is validated before a process is spawned.
 """
 
 from __future__ import annotations
 
 import multiprocessing as mp
-import os
 import pickle
-import time
-from typing import Any, Callable
+from typing import Any
 
 from .budget import Budget
 from .contracts import Contract
+from .errors import ConfigurationError
 from .result import Result, Status
-from .errors import BudgetExceededError
 
 
-def _worker_target(
-    rt_payload, x, intent_payload, contract_payload, limits_payload, queue
-):
+def _worker_target(payload: bytes, queue) -> None:
     """Entry point executed inside the worker process."""
     try:
         from .runtime import Runtime
 
-        rt = Runtime.__new__(Runtime)
-        rt.__init__(
-            registry=pickle.loads(rt_payload["registry"]),
-            policy=pickle.loads(rt_payload["policy"]),
-        )
-        contract = pickle.loads(contract_payload)
-        result = rt.run(
-            x,
-            intent=pickle.loads(intent_payload),
-            contract=contract,
-            budget=pickle.loads(limits_payload),
-        )
+        data = pickle.loads(payload)
+        rt = Runtime(registry=data["registry"], policy=data["policy"])
+        result = rt.run(data["x"], intent=data["intent"], contract=data["contract"], budget=data["budget"])
+        result.trace = None  # traces may hold unpicklable values; keep the summary
         queue.put(("ok", result))
     except BaseException as exc:  # noqa: BLE001 - surface any worker failure
         queue.put(("err", repr(exc)))
-    finally:
-        try:
-            queue.close()
-        except Exception:  # pragma: no cover - defensive
-            pass
 
 
 class ProcessWorker:
@@ -59,23 +44,27 @@ class ProcessWorker:
         self.runtime = runtime
         self.timeout_ms = timeout_ms
 
-    def run(self, x, intent, contract, budget) -> Result:
+    def run(self, x: Any, intent: str, contract: Contract, budget: Budget) -> Result:
+        try:
+            payload = pickle.dumps(
+                {
+                    "registry": self.runtime.registry,
+                    "policy": self.runtime.policy,
+                    "x": x,
+                    "intent": intent,
+                    "contract": contract,
+                    "budget": budget,
+                }
+            )
+        except Exception as exc:
+            raise ConfigurationError(
+                f"ProcessWorker payload is not picklable ({exc!r}); use module-level "
+                "functions for operators, cost functions, checks and policies"
+            ) from exc
+
         ctx = mp.get_context("spawn")
-        queue: mp.Queue = ctx.Queue()
-        # Pickle-able payloads; the Runtime itself may hold unpicklable policy state.
-        registry_payload = {"registry": self._dumps(self.runtime.registry)}
-        policy_payload = self._dumps(self.runtime.policy)
-        process = ctx.Process(
-            target=_worker_target,
-            args=(
-                registry_payload,
-                x,
-                policy_payload,
-                self._dumps(contract),
-                self._dumps(budget),
-                queue,
-            ),
-        )
+        queue = ctx.Queue()
+        process = ctx.Process(target=_worker_target, args=(payload, queue))
         process.start()
         process.join(timeout=self.timeout_ms / 1000.0)
 
@@ -85,28 +74,15 @@ class ProcessWorker:
             return Result(
                 Status.BUDGET_EXCEEDED,
                 reason=f"wall-time watchdog exceeded {self.timeout_ms} ms",
-                costs=budget.snapshot() if hasattr(budget, "snapshot") else {},
+                costs={"wall_ms": self.timeout_ms, "exceeded": True},
             )
-
-        if queue.empty():
-            return Result(
-                Status.EXECUTION_ERROR,
-                reason="worker process exited without producing a result",
-                costs={},
-            )
-
-        kind, payload = queue.get()
+        try:
+            kind, data = queue.get(timeout=1.0)
+        except Exception:
+            return Result(Status.EXECUTION_ERROR, reason="worker exited without a result")
         if kind == "ok":
-            return payload
-        return Result(
-            Status.EXECUTION_ERROR,
-            reason=f"worker failure: {payload}",
-            costs={},
-        )
-
-    @staticmethod
-    def _dumps(obj) -> bytes:
-        return pickle.dumps(obj)
+            return data
+        return Result(Status.EXECUTION_ERROR, reason=f"worker failure: {data}")
 
 
 def run_in_process(runtime, x, intent, contract, budget) -> Result:

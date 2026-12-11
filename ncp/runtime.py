@@ -2,33 +2,44 @@
 
 Implements the state-transition semantics from the spec::
 
-    s₀ = Init(x, c);  aₜ ~ π(· | sₜ, C, bₜ)
-    sₜ₊₁ = Execute(sₜ, aₜ);  bₜ₊₁ = bₜ − Cost(aₜ)
+    s0 = Init(x, c);  a_t ~ pi(. | s_t, C, b_t)
+    s_{t+1} = Execute(s_t, a_t);  b_{t+1} = b_t - Cost(a_t)
 
-Only the runtime mutates registers.  RETURN references an existing
-value; ABSTAIN terminates explicitly.  The policy may not declare
-success by itself — that decision belongs to the verifier.
+Invariants enforced here:
 
-The runtime depends on protocols (``Meter``, ``Verifier``) rather than
-concrete policy/architecture implementations, so it does not import or
-require PyTorch, a specific neural architecture, or an LLM provider.
+* Only the runtime mutates registers (via :func:`ncp.executor.apply_step`).
+* The policy sees an independent fork of the state and a read-only operator
+  lookup -- never the live state, the contract's check, or the verifier.
+* The action that runs is exactly a legal action, including its ``op_id``.
+* **No value commits once any budget limit is exceeded** -- checked after
+  the verification charge on every RETURN (``Ledger.commit_allowed``).
+
+The runtime depends on protocols (``Meter``, ``Verifier``) rather than on a
+policy implementation, so it never imports PyTorch or an LLM provider.
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
-import time
+import copy
 import uuid
 
-from .actions import Action, Lit, Opcode, Ref, TERMINAL_OPCODES, Operand
-from .budget import Budget, Ledger, Meter
+from .actions import Action, Opcode, Ref
+from .budget import Budget, Ledger
 from .contracts import Contract
-from .errors import ExecutionError, NcpError, SecurityError
+from .executor import ExecutionFault, apply_step, execute_action
 from .registry import Registry
-from .result import Result, Status
-from .state import WorkingState, ReadOnlyState
+from .result import Provenance, Result, Status
+from .state import IsolationMode, OperatorLookup, WorkingState
 from .trace import Trace
 from .verifier import ContractVerifier, Verifier
+
+_FAULT_STATUS = {
+    "budget": Status.BUDGET_EXCEEDED,
+    "operator": Status.EXECUTION_ERROR,
+    "illegal": Status.EXECUTION_ERROR,
+    "security": Status.SECURITY_VIOLATION,
+}
 
 
 class Runtime:
@@ -38,10 +49,10 @@ class Runtime:
         registry: operator registry (capability source).
         verifier: decides whether a candidate output satisfies the
             contract.  Defaults to :class:`ContractVerifier`.
-        policy: action-selection policy.  May be passed per-call instead.
+        policy: action-selection policy.  May be passed per call instead.
+        isolation: default operator isolation mode.
     """
 
-    # Static work-unit charges for bookkeeping operations.
     GUARD_COST = 1
     VERIFICATION_COST = 2
 
@@ -50,12 +61,14 @@ class Runtime:
         registry: Registry | None = None,
         verifier: Verifier | None = None,
         policy=None,
+        isolation: IsolationMode = IsolationMode.TRUSTED,
     ):
         self.registry = registry or Registry()
         self.verifier = verifier or ContractVerifier()
         self.policy = policy
+        self.isolation = isolation
 
-    # -- public entry points ------------------------------------------
+    # -- public entry point -------------------------------------------
 
     def run(
         self,
@@ -64,194 +77,159 @@ class Runtime:
         contract: Contract,
         budget: Budget | None = None,
         policy=None,
-        meter: Meter | None = None,
+        meter: Ledger | None = None,
+        verifier: Verifier | None = None,
+        isolation: IsolationMode | None = None,
     ) -> Result:
         """Execute ``x`` under ``intent`` within ``contract`` and ``budget``.
 
-        Returns a :class:`Result`.  On ``SUCCESS`` the value is the
-        verifier-accepted output.  No result commits if the budget is
-        exhausted at any point (including during verification).
+        If ``meter`` is given it is charged directly (so a caller can make
+        several attempts share one budget, e.g. replay then fallback); its
+        own limits apply and ``budget`` is ignored.
         """
-        if budget is None:
-            budget = Budget()
-        ledger = Ledger(budget)
+        ledger = meter if meter is not None else Ledger(budget or Budget())
+        ver = verifier or self.verifier
+        mode = isolation or self.isolation
         trace_id = uuid.uuid4().hex
         trace = Trace(
             trace_id=trace_id,
-            input_signature=_signature(x, contract.input_type),
+            input_signature=signature(x, contract.input_type),
+            binding=self.binding(contract, intent),
         )
 
         ok, reason = contract.validate_input(x)
         if not ok:
-            return Result(
-                Status.INVALID_INPUT,
-                reason=reason,
-                costs=ledger.snapshot(),
-                trace_id=trace_id,
-                trace=trace,
-            )
+            return self._terminal(Status.INVALID_INPUT, reason, ledger, trace, provenance=Provenance.NONE)
 
-        state = self._initialize_state(x, intent, contract, ledger, trace_id)
         pol = policy or self.policy
 
-        while ledger.can_continue():
+        state = self.initialize_state(x, intent, contract, ledger, trace_id)
+
+        while True:
+            if not ledger.can_continue():
+                return self._terminal(Status.BUDGET_EXCEEDED, "budget exhausted", ledger, trace, state)
             ledger.charge_step()
-            if ledger.exceeded:
-                break
 
             legal = self.registry.legal_actions(state, contract, ledger)
             if not legal:
-                return self._terminal(
-                    Status.ABSTAIN, "no legal actions", state, ledger, trace
-                )
+                return self._terminal(Status.ABSTAIN, "no legal actions", ledger, trace, state)
+            if pol is None:
+                return self._terminal(Status.EXECUTION_ERROR, "no policy configured", ledger, trace, state)
 
             ledger.charge_policy_call()
+            if ledger.over_limit():
+                return self._terminal(Status.BUDGET_EXCEEDED, "budget exhausted", ledger, trace, state)
             try:
-                action = pol.select(state, legal, ledger)
-            except Exception as exc:  # pragma: no cover - defensive
+                action = pol.select(self.policy_view(state), list(legal), ledger)
+            except Exception as exc:
                 return self._terminal(
-                    Status.EXECUTION_ERROR,
-                    f"policy raised: {exc!r}",
-                    state,
-                    ledger,
-                    trace,
+                    Status.EXECUTION_ERROR, f"policy raised: {exc!r}", ledger, trace, state
                 )
 
             if action is None or action.op is Opcode.ABSTAIN:
-                return self._terminal(
-                    Status.ABSTAIN,
-                    action.reason or "policy abstained",
-                    state,
-                    ledger,
-                    trace,
-                )
+                why = (action.reason if action is not None else None) or "policy abstained"
+                return self._terminal(Status.ABSTAIN, why, ledger, trace, state)
 
-            # Guard: action must be legal.  Meter the guard check.
             ledger.charge_guard(self.GUARD_COST)
             try:
-                self._guard(action, legal)
-            except ExecutionError as exc:
-                # The policy selected an illegal action; treat as a policy
-                # execution failure rather than an unhandled exception.
+                action = self.bind(action, legal)
+            except ExecutionFault as exc:
                 return self._terminal(
                     Status.EXECUTION_ERROR,
                     f"policy selected illegal action: {exc.reason}",
-                    state,
                     ledger,
                     trace,
+                    state,
                 )
+            if ledger.over_limit():
+                return self._terminal(Status.BUDGET_EXCEEDED, "budget exhausted", ledger, trace, state)
 
             if action.op is Opcode.RETURN:
-                returned = self._handle_return(
-                    action, state, contract, x, ledger, trace
-                )
-                if returned is None:
-                    # Rejected RETURN: continue searching for other actions.
+                result = self._handle_return(action, state, contract, x, ledger, trace, ver)
+                if result is None:
                     continue
-                return returned
+                return result
 
-            # Non-terminal action: execute and store the result.
             try:
-                t0 = time.perf_counter()
-                result = self._execute_action(action, state, ledger)
-                wall_ms = (time.perf_counter() - t0) * 1000.0
-            except ExecutionError as exc:
-                # Operator errors (e.g. REDUCE on empty list) are converted
-                # to a terminal EXECUTION_ERROR result, not allowed to
-                # propagate as unhandled exceptions.  Budget already
-                # charged for the step and the operator's work cost.
+                outcome = execute_action(self.registry, state, action, ledger, mode)
+            except ExecutionFault as exc:
                 return self._terminal(
-                    Status.EXECUTION_ERROR,
+                    _FAULT_STATUS[exc.kind],
                     f"operator {action.op.value} failed: {exc.reason}",
-                    state,
                     ledger,
                     trace,
-                )
-            except NcpError as exc:
-                return self._terminal(
-                    Status.EXECUTION_ERROR,
-                    f"operator {action.op.value} failed: {exc!r}",
                     state,
-                    ledger,
-                    trace,
                 )
-            except Exception as exc:
-                return self._terminal(
-                    Status.EXECUTION_ERROR,
-                    f"operator {action.op.value} raised: {exc!r}",
-                    state,
-                    ledger,
-                    trace,
-                )
-
-            # Enforce "only the runtime mutates registers": the operator
-            # result is appended by the runtime alone.  Detect any
-            # register-count change caused by the operator (effect
-            # violation) as a security error.
-            register_count_before = len(state.registers)
-            new_index = state.write_register(result)
-            # Track which input registers have been reduced, so the policy
-            # does not repeatedly reduce the same input after rejection.
-            if action.op is Opcode.REDUCE and len(action.operands) >= 1:
-                input_idx = action.operands[0]
-                if isinstance(input_idx, Ref):
-                    state.reduced_registers.add(input_idx.index)
-                elif isinstance(input_idx, int):
-                    state.reduced_registers.add(input_idx)
-            if len(state.registers) != register_count_before + 1:
-                return self._terminal(
-                    Status.EXECUTION_ERROR,
-                    f"operator {action.op.value} violated effect purity "
-                    f"(mutated register count)",
-                    state,
-                    ledger,
-                    trace,
-                )
-            ledger.track_memory(result)
-
-            action_result = Action(action.op, action.operands, result_register=new_index)
-            state.observe(action.op.value, action.operands, result, wall_ms=wall_ms)
-            trace.actions.append(action_result)
+            recorded = apply_step(state, action, outcome, ledger)
+            trace.actions.append(recorded)
             trace.add_event(
-                state.step - 1, action.op.value, action.operands, result, wall_ms=wall_ms
+                state.step - 1, action.op.value, recorded.operands, outcome.value,
+                wall_ms=outcome.wall_ms, op_id=outcome.op_id,
             )
 
-        # Loop exited without RETURN success: budget exhausted.
-        return self._terminal(
-            Status.BUDGET_EXCEEDED, "budget exhausted", state, ledger, trace
-        )
+    # -- reusable pieces (also used by replay and search) --------------
 
-    # -- internals -----------------------------------------------------
+    def binding(self, contract: Contract, intent: str) -> dict:
+        return {
+            "contract": contract.fingerprint(),
+            "registry": self.registry.fingerprint(),
+            "intent": intent,
+        }
 
-    def _initialize_state(
-        self, x: Any, intent: str, contract: Contract, ledger: Ledger, trace_id: str
+    def initialize_state(
+        self, x: Any, intent: str, contract: Contract, ledger: Ledger | None, trace_id: str
     ) -> WorkingState:
-        state = WorkingState(
-            input_value=x,
+        """``s0 = Init(x, c)``.  The input is deep-copied so nothing NCP does
+        can mutate an object the caller still holds."""
+        x_own = copy.deepcopy(x)
+        return WorkingState(
+            input_value=x_own,
             input_type=contract.input_type,
-            registers=[x],
+            registers=[x_own],
             intent=intent,
             trace_id=trace_id,
             ledger=ledger,
+            contract_output_type=contract.output_type,
+            registry=self.registry,
         )
-        # Expose the expected output type to the policy (read-only view).
-        state.contract_output_type = contract.output_type  # type: ignore[attr-defined]
-        state.registry = self.registry  # type: ignore[attr-defined]
-        return state
 
-    def _guard(self, action: Action, legal: list[Action]) -> None:
-        """Runtime guard: action must be legal.
+    @staticmethod
+    def policy_view(state: WorkingState) -> WorkingState:
+        """What a policy may see: an independent deep copy with a read-only
+        operator lookup.  Register *values* are copied too, so a policy that
+        mutates a list it was shown cannot corrupt the live registers."""
+        view = state.fork()
+        view.registers = copy.deepcopy(view.registers)
+        view.input_value = view.registers[0] if view.registers else copy.deepcopy(state.input_value)
+        view.registry = OperatorLookup(state.registry) if state.registry is not None else None
+        return view
 
-        Comparison is structural (opcode + normalized operands) so that a
-        policy may pass either a bare ``str`` or a :class:`Lit` for an
-        operator-reference operand.
+    @staticmethod
+    def bind(action: Action, legal: list[Action]) -> Action:
+        """Runtime guard.  Returns the legal action the policy selected.
+
+        Matching is structural.  An action naming ``op_id`` must equal a
+        legal action exactly; one omitting it must match exactly one legal
+        action by opcode + operands (otherwise it is ambiguous).
         """
+        if action.op_id is not None:
+            key = action.key()
+            for a in legal:
+                if a.key() == key:
+                    return a
+            raise ExecutionFault("illegal", f"illegal action {action.op.value} ({action.op_id})")
+        loose = action.loose_key()
+        matches = [a for a in legal if a.loose_key() == loose]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            raise ExecutionFault("illegal", f"illegal action {action.op.value} selected by policy")
+        raise ExecutionFault(
+            "illegal",
+            f"ambiguous action {action.op.value}: {len(matches)} operators match; name op_id",
+        )
 
-        def normalize(a: Action) -> Action:
-            return Action(a.op, a.normalized_operands(), a.result_register, a.reason)
-
-        if normalize(action) not in [normalize(a) for a in legal]:
-            raise ExecutionError(f"illegal action {action.op.value} selected by policy")
+    # -- internals -----------------------------------------------------
 
     def _handle_return(
         self,
@@ -261,120 +239,95 @@ class Runtime:
         x: Any,
         ledger: Ledger,
         trace: Trace,
-    ) -> Result:
-        operand = action.operands[0] if action.operands else None
-        index = operand.index if isinstance(operand, Ref) else int(operand)
+        verifier: Verifier,
+    ) -> Optional[Result]:
+        operand = action.normalized_operands()[0] if action.operands else None
+        if not isinstance(operand, Ref):
+            return self._terminal(Status.EXECUTION_ERROR, "RETURN needs a register", ledger, trace, state)
+        index = operand.index
         try:
             y = state.register_value(index)
         except IndexError as exc:
-            state.failed_returns.add(index if isinstance(index, int) else -1)
             return self._terminal(
-                Status.EXECUTION_ERROR,
-                f"RETURN operand invalid: {exc!r}",
-                state,
-                ledger,
-                trace,
+                Status.EXECUTION_ERROR, f"RETURN operand invalid: {exc}", ledger, trace, state
             )
 
-        # Verify the candidate output against the contract; metered.
         ledger.charge_verification(self.VERIFICATION_COST)
-        outcome = self.verifier.verify(x, y, contract)
+        if not ledger.commit_allowed():
+            return self._terminal(
+                Status.BUDGET_EXCEEDED, "budget exhausted during verification", ledger, trace, state
+            )
+        outcome = verifier.verify(x, y, contract)
         if not outcome.accepted:
-            # Invalid candidate: record rejection and continue searching.
-            # The register index is added to failed_returns so the policy
-            # will not try RETURN on it again.
             state.failed_returns.add(index)
             state.rejected.append(action)
             state.observe("RETURN", action.operands, y, error=outcome.reason)
             trace.add_event(state.step - 1, "RETURN", action.operands, y, error=outcome.reason)
-            # If verification exhausted the budget, terminate.
-            if not ledger.can_continue():
-                return self._terminal(
-                    Status.BUDGET_EXCEEDED,
-                    "budget exhausted during verification",
-                    state,
-                    ledger,
-                    trace,
-                )
-            # Signal the caller to continue the execution loop.
             return None
 
+        # Commit gate: re-checked after verification (wall time can elapse
+        # inside a costly check).
+        if not ledger.commit_allowed():
+            return self._terminal(
+                Status.BUDGET_EXCEEDED, "budget exceeded before commit", ledger, trace, state
+            )
         state.observe("RETURN", action.operands, y)
         trace.add_event(state.step - 1, "RETURN", action.operands, y)
         trace.final_value = y
         trace.accepted = True
+        trace.return_register = index
         return self._terminal(
-            Status.SUCCESS,
-            outcome.reason,
-            state,
-            ledger,
-            trace,
-            value=y,
+            Status.SUCCESS, outcome.reason, ledger, trace, state,
+            value=y, validation_level=outcome.validation_level,
         )
-
-    def _execute_action(self, action: Action, state: WorkingState, ledger: Ledger) -> Any:
-        operator = self._select_operator(action, state)
-        # Operators receive a read-only view of state.
-        resolved = [_resolve_operand(state, o) for o in action.operands]
-        if operator.impl is None:
-            raise ExecutionError(f"no implementation for {action.op.value}")
-        # Meter the operator's declared cost bound.
-        ledger.charge_work(operator.cost_bound)
-        return operator.impl(ReadOnlyState(state), *resolved)
-
-    def _select_operator(self, action: Action, state: WorkingState):
-        candidates = self.registry.operators_for(action.op)
-        if not candidates:
-            raise ExecutionError(f"no registered operator for {action.op.value}")
-        # FILTER/MAP/REDUCE resolve their predicate/transform/reducer by id
-        # inside their own implementation; here we return the structural op.
-        return candidates[0]
 
     def _terminal(
         self,
         status: Status,
         reason: str,
-        state: WorkingState,
         ledger: Ledger,
         trace: Trace,
+        state: WorkingState | None = None,
         value: Any = None,
+        validation_level: str = "sound",
+        provenance: Provenance = Provenance.POLICY,
     ) -> Result:
+        diagnostics = {}
+        if state is not None:
+            diagnostics["rejected_returns"] = len(state.rejected)
+            diagnostics["registers"] = len(state.registers)
         return Result(
             status=status,
-            value=value,
+            value=value if status is Status.SUCCESS else None,
+            validation_level=validation_level,
             reason=reason,
             costs=ledger.snapshot(),
             trace_id=trace.trace_id,
             trace=trace,
+            provenance=provenance,
+            diagnostics=diagnostics,
         )
 
 
-def _signature(x: Any, input_type: Any) -> str:
-    """Normalized input-shape key used for the adaptive trace cache.
+def signature(x: Any, input_type: Any) -> str:
+    """Normalized input-shape key used to bucket the adaptive trace cache.
 
-    Two inputs with the same shape share cached strategies.  Deliberately
-    excludes input *values* so traces generalize across same-shaped inputs.
+    Deliberately excludes input *values* so traces can generalize across
+    same-shaped inputs.  Replay never trusts the bucket: every replayed step
+    is re-checked for legality and the result is re-verified.
     """
-    from .contracts import get_args, get_origin
+    from typing import get_args, get_origin
 
     parts = [str(input_type)]
     origin = get_origin(input_type)
     if origin is list and isinstance(x, list):
-        parts.append(f"len={len(x)}")
-        args = get_args(input_type)
-        if args:
-            elem_types = {type(v).__name__ for v in x}
-            parts.append(f"elem={','.join(sorted(elem_types))}")
+        parts.append("empty" if not x else "nonempty")
+        if get_args(input_type):
+            parts.append("elem=" + ",".join(sorted({type(v).__name__ for v in x})))
     elif isinstance(x, (int, float, bool, str)):
         parts.append(f"type={type(x).__name__}")
     return "|".join(parts)
 
 
-def _resolve_operand(state: WorkingState, operand: Operand) -> Any:
-    if isinstance(operand, Ref):
-        return state.register_value(operand.index)
-    if isinstance(operand, Lit):
-        return operand.value
-    if isinstance(operand, int):
-        return state.register_value(operand)
-    return operand
+# Back-compat alias (pre-0.3.1 private name).
+_signature = signature

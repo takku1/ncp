@@ -21,9 +21,14 @@ def test_ledger_can_continue_depletes_steps():
     assert led.can_continue() is True
     led.charge_step()
     assert led.can_continue() is True
-    led.charge_step()  # 3 == limit -> exceeded
+    led.charge_step()  # 3 == limit -> exhausted, but not exceeded
     assert led.can_continue() is False
+    assert led.exhausted is True
+    assert led.exceeded is False
+    assert led.commit_allowed() is True
+    led.charge_step()  # 4 > limit -> exceeded, latches
     assert led.exceeded is True
+    assert led.commit_allowed() is False
 
 
 def test_ledger_charge_work():
@@ -42,6 +47,8 @@ def test_ledger_charge_policy_call():
     led.charge_policy_call()
     led.charge_policy_call()
     assert led.can_continue() is False
+    assert led.exceeded is False
+    led.charge_policy_call()
     assert led.exceeded is True
 
 

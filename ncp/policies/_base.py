@@ -1,4 +1,4 @@
-"""Policy interface :contentReference[oaicite:0]{index=0}."""
+"""Policy interface."""
 
 from __future__ import annotations
 
