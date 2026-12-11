@@ -24,15 +24,15 @@ from typing import Any, Optional
 import copy
 import uuid
 
-from .actions import Action, Opcode, Ref
-from .budget import Budget, Ledger
+from .actions import Action, Lit, Opcode, Ref
+from .budget import Budget, Ledger, LedgerReading
 from .contracts import Contract
 from .executor import ExecutionFault, apply_step, execute_action
 from .registry import Registry
 from .result import Provenance, Result, Status
 from .state import IsolationMode, OperatorLookup, WorkingState
 from .trace import Trace
-from .verifier import ContractVerifier, Verifier
+from .verifier import ContractVerifier, Verifier, guarded_verify
 
 _FAULT_STATUS = {
     "budget": Status.BUDGET_EXCEEDED,
@@ -62,7 +62,9 @@ class Runtime:
         verifier: Verifier | None = None,
         policy=None,
         isolation: IsolationMode = IsolationMode.TRUSTED,
+        audit_determinism: bool = False,
     ):
+        self.audit_determinism = audit_determinism
         self.registry = registry or Registry()
         self.verifier = verifier or ContractVerifier()
         self.policy = policy
@@ -120,10 +122,17 @@ class Runtime:
             if ledger.over_limit():
                 return self._terminal(Status.BUDGET_EXCEEDED, "budget exhausted", ledger, trace, state)
             try:
-                action = pol.select(self.policy_view(state), list(legal), ledger)
+                decision = pol.select(self.policy_view(state), list(legal), LedgerReading.of(ledger))
             except Exception as exc:
                 return self._terminal(
                     Status.EXECUTION_ERROR, f"policy raised: {exc!r}", ledger, trace, state
+                )
+            try:
+                action = canonical_decision(decision)
+            except ExecutionFault as exc:
+                return self._terminal(
+                    Status.EXECUTION_ERROR, f"policy returned an invalid decision: {exc.reason}",
+                    ledger, trace, state,
                 )
 
             if action is None or action.op is Opcode.ABSTAIN:
@@ -151,7 +160,8 @@ class Runtime:
                 return result
 
             try:
-                outcome = execute_action(self.registry, state, action, ledger, mode)
+                outcome = execute_action(self.registry, state, action, ledger, mode,
+                                         self.audit_determinism)
             except ExecutionFault as exc:
                 return self._terminal(
                     _FAULT_STATUS[exc.kind],
@@ -257,7 +267,7 @@ class Runtime:
             return self._terminal(
                 Status.BUDGET_EXCEEDED, "budget exhausted during verification", ledger, trace, state
             )
-        outcome = verifier.verify(x, y, contract)
+        outcome = guarded_verify(verifier, x, y, contract)
         if not outcome.accepted:
             state.failed_returns.add(index)
             state.rejected.append(action)
@@ -307,6 +317,49 @@ class Runtime:
             provenance=provenance,
             diagnostics=diagnostics,
         )
+
+
+_OPERAND_SCALARS = (str, int)
+
+
+def canonical_decision(decision: Any) -> Optional[Action]:
+    """Rebuild a policy's decision from plain data.
+
+    The controller is untrusted, so its return value is never used as-is: an
+    Action subclass, a duck-typed impostor or an object with hostile
+    ``__eq__``/``key`` methods is reduced to a fresh :class:`Action` built
+    only from an :class:`Opcode`, ``Ref``/``Lit``/``str``/``int`` operands
+    and an optional ``str`` op_id -- or rejected.
+    """
+    if decision is None:
+        return None
+    if not isinstance(decision, Action):
+        raise ExecutionFault("illegal", f"decision is {type(decision).__name__}, not an Action")
+    try:
+        op = object.__getattribute__(decision, "op")
+        operands = object.__getattribute__(decision, "operands")
+        op_id = object.__getattribute__(decision, "op_id")
+        reason = object.__getattribute__(decision, "reason")
+    except AttributeError as exc:
+        raise ExecutionFault("illegal", f"malformed decision: {exc}") from exc
+    if type(op) is not Opcode:
+        raise ExecutionFault("illegal", "decision opcode is not an Opcode")
+    if op_id is not None and type(op_id) is not str:
+        raise ExecutionFault("illegal", "decision op_id must be a str")
+    if type(operands) is not tuple or len(operands) > 8:
+        raise ExecutionFault("illegal", "decision operands must be a short tuple")
+    clean = []
+    for o in operands:
+        if type(o) is Ref and type(o.index) is int:
+            clean.append(Ref(o.index))
+        elif type(o) is Lit and type(o.value) in _OPERAND_SCALARS:
+            clean.append(Lit(o.value))
+        elif type(o) in _OPERAND_SCALARS:
+            clean.append(o)
+        else:
+            raise ExecutionFault("illegal", f"operand of type {type(o).__name__} not allowed")
+    reason = reason if type(reason) is str else None
+    return Action(op, tuple(clean), None, reason, op_id)
 
 
 def signature(x: Any, input_type: Any) -> str:

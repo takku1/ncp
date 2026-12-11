@@ -169,6 +169,14 @@ def callable_digest(fn: Callable, depth: int = 0) -> str:
     return h.hexdigest()[:16]
 
 
+def accept_well_typed(x: Any, y: Any) -> bool:
+    """The check of a type-only contract (output schema is checked separately)."""
+    return True
+
+
+LEVEL_RANK = {HEURISTIC: 0, PARTIAL: 1, SOUND: 2}
+
+
 @dataclass(frozen=True)
 class Contract:
     """A binding specification for a :class:`~ncp.api.NeuralOp`.
@@ -191,13 +199,13 @@ class Contract:
 
     input_type: Any
     output_type: Any
-    check: Callable[[Any, Any], bool]
+    check: Optional[Callable[[Any, Any], bool]] = None
     allowed_ops: frozenset = field(default_factory=frozenset)
     tolerances: dict = field(default_factory=dict)
     applicability_domain: Optional[Callable[[Any], bool]] = None
     version: str = "0.1"
     semantic_id: Optional[str] = None
-    validation_level: str = SOUND
+    validation_level: Optional[str] = None
 
     def __post_init__(self) -> None:
         for name in ("input_type", "output_type"):
@@ -207,6 +215,17 @@ class Contract:
                     f"Contract.{name}={ann!r} is not a supported annotation; "
                     "validation would not be exact (fail-closed policy)"
                 )
+        # What an acceptance proves is never assumed: a missing check is a
+        # type-only (heuristic) contract, an undeclared check is partial,
+        # and SOUND must be declared by the contract's author.
+        if self.check is None:
+            if self.validation_level == SOUND:
+                raise ConfigurationError("a contract without a check cannot be SOUND")
+            object.__setattr__(self, "check", accept_well_typed)
+            if self.validation_level is None:
+                object.__setattr__(self, "validation_level", HEURISTIC)
+        elif self.validation_level is None:
+            object.__setattr__(self, "validation_level", PARTIAL)
         if not callable(self.check):
             raise ConfigurationError("Contract.check must be callable")
         if self.validation_level not in (SOUND, PARTIAL, HEURISTIC):

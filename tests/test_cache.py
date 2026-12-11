@@ -53,7 +53,9 @@ def test_stale_binding_is_refused_even_if_key_collides():
     bucket[-1].binding["registry"] = "forged"
     res = op.try_call([-5, 10, 0, 3])
     assert res.ok and res.provenance is Provenance.POLICY
-    assert op.cache_stats["evicted_stale"] == 1
+    # The binding is covered by the trace's seal, so forging it is caught
+    # as tampering before the binding comparison even runs.
+    assert op.cache_stats["integrity_violations"] == 1
 
 
 def test_inapplicable_replay_falls_back_and_evicts():
@@ -89,7 +91,7 @@ def test_replay_uses_returned_register_not_last():
 
     from ncp import Contract
     c = Contract(list[int], list[int], lambda x, y: y == [v for v in x if v % 2 == 0],
-                 frozenset({Opcode.FILTER, Opcode.SORT, Opcode.RETURN}))
+                 frozenset({Opcode.FILTER, Opcode.SORT, Opcode.RETURN}), validation_level="sound")
     reg = make_registry()
     for op_id in list(reg._by_id):
         o = reg.by_id(op_id)

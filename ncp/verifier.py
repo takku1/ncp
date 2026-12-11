@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol, runtime_checkable
 
-from .contracts import Contract
+from .contracts import Contract, validate_type
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class VerificationOutcome:
 
     accepted: bool
     reason: str
-    validation_level: str = "sound"
+    validation_level: str = "heuristic"  # fail-closed: a level must be claimed explicitly
 
 
 @runtime_checkable
@@ -44,6 +44,26 @@ class ContractVerifier:
         if not ok:
             return VerificationOutcome(accepted=False, reason=reason, validation_level=level)
         return VerificationOutcome(accepted=True, reason="contract accepted output", validation_level=level)
+
+
+def guarded_verify(verifier: Verifier, input_value: Any, output: Any, contract: Contract) -> VerificationOutcome:
+    """The kernel's view of verification.
+
+    Independently of the (pluggable) verifier, the output must match the
+    contract's output schema; a verifier that raises, or returns something
+    other than a :class:`VerificationOutcome`, rejects.  No verifier can
+    launder a wrongly typed value or crash a call.
+    """
+    if not validate_type(output, contract.output_type):
+        return VerificationOutcome(False, f"output does not match schema {contract.output_type!r}",
+                                   contract.validation_level)
+    try:
+        outcome = verifier.verify(input_value, output, contract)
+    except Exception as exc:
+        return VerificationOutcome(False, f"verifier raised: {exc!r}", contract.validation_level)
+    if not isinstance(outcome, VerificationOutcome) or type(outcome.accepted) is not bool:
+        return VerificationOutcome(False, "verifier returned a malformed outcome", contract.validation_level)
+    return outcome
 
 
 class CountingVerifier:

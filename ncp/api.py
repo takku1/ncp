@@ -23,14 +23,32 @@ the cached trace is **replayed under guard**:
 
 A failed replay is charged to the same ledger, evicts the trace, and falls
 back to the policy loop with whatever budget remains.
+
+Memory is part of the executable
+--------------------------------
+The trace cache changes future behaviour, so it is guarded like code:
+
+* **Learning is gated.**  Only results whose ``validation_level`` is at
+  least ``learn_from`` (default ``SOUND``) are cached.  A wrong answer
+  that slipped through a weak, type-only contract is never promoted into
+  the behaviour of every later call (feedback poisoning).
+* **Memory is sealed.**  Each cached trace is sealed with an HMAC (key held
+  by this ``NeuralOp``, never by the trace) over its program and binding.
+  A trace whose seal does not verify is an integrity violation: the whole
+  cache is dropped, and the call falls back to the policy loop.
+* **Replay never trusts memory.**  Even a correctly sealed trace is
+  re-checked step by step and re-verified (see above).
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
+import hashlib
+import hmac
+import secrets
 
 from .budget import Budget, Ledger
-from .contracts import Contract
+from .contracts import LEVEL_RANK, SOUND, Contract
 from .errors import (
     AbstainError,
     BudgetExceededError,
@@ -80,6 +98,7 @@ class NeuralOp:
         verifier: Optional[Verifier] = None,
         adaptive_cache_size: int = 64,
         adaptive: bool = True,
+        learn_from: str = SOUND,
     ):
         self.runtime = runtime
         self.intent = intent
@@ -88,10 +107,16 @@ class NeuralOp:
         self.policy = policy
         self.verifier = verifier or runtime.verifier
         self.adaptive = adaptive
+        if learn_from not in LEVEL_RANK:
+            raise ValueError(f"unknown validation level {learn_from!r}")
+        self.learn_from = learn_from
+        self._seal_key = secrets.token_bytes(32)
+        self._seals: dict[str, bytes] = {}
         self._trace_cache: dict[str, list[Trace]] = {}
         self._cache_size = adaptive_cache_size
         self._call_count = 0
-        self.cache_stats = {"hits": 0, "replay_success": 0, "replay_failure": 0, "evicted_stale": 0}
+        self.cache_stats = {"hits": 0, "replay_success": 0, "replay_failure": 0, "evicted_stale": 0,
+                            "integrity_violations": 0, "not_learned": 0}
 
     def __call__(self, x: Any) -> Any:
         result = self.try_call(x)
@@ -126,6 +151,9 @@ class NeuralOp:
                 self.cache_stats["replay_failure"] += 1
                 replay_diag["replay_failure"] = result.reason
                 self._evict(sig, cached)
+                if result.diagnostics.get("integrity_violation"):
+                    replay_diag["integrity_violation"] = True
+                    self.clear_cache()
                 if result.status in (Status.BUDGET_EXCEEDED, Status.SECURITY_VIOLATION):
                     result.diagnostics.update(replay_diag)
                     return result
@@ -135,7 +163,10 @@ class NeuralOp:
         )
         result.diagnostics.update(replay_diag)
         if result.ok and result.trace is not None and self.adaptive:
-            self._cache_trace(sig, result.trace)
+            if LEVEL_RANK.get(result.validation_level, -1) >= LEVEL_RANK[self.learn_from]:
+                self._cache_trace(sig, result.trace)
+            else:
+                self.cache_stats["not_learned"] += 1
         return result
 
     # -- adaptive trace cache -----------------------------------------
@@ -158,8 +189,24 @@ class NeuralOp:
         if any(t.program() == trace.program() for t in bucket):
             return
         if len(bucket) >= self._cache_size:
-            bucket.pop(0)
+            dropped = bucket.pop(0)
+            self._seals.pop(dropped.trace_id, None)
         bucket.append(trace)
+        self._seal(trace)
+
+    def _seal_payload(self, trace: Trace) -> bytes:
+        prog = [a.canonical() for a in trace.actions]
+        return repr((prog, trace.return_register, sorted(trace.binding.items()),
+                     trace.trace_id)).encode()
+
+    def _seal(self, trace: Trace) -> None:
+        self._seals[trace.trace_id] = hmac.new(self._seal_key, self._seal_payload(trace),
+                                               hashlib.sha256).digest()
+
+    def _seal_ok(self, trace: Trace) -> bool:
+        want = self._seals.get(trace.trace_id)
+        got = hmac.new(self._seal_key, self._seal_payload(trace), hashlib.sha256).digest()
+        return want is not None and hmac.compare_digest(want, got)
 
     def _evict(self, sig: str, trace: Trace) -> None:
         bucket = self._trace_cache.get(self._cache_key(sig), [])
@@ -168,9 +215,15 @@ class NeuralOp:
 
     def clear_cache(self) -> None:
         self._trace_cache.clear()
+        self._seals.clear()
 
     def _replay_trace(self, trace: Trace, x: Any, ledger: Ledger) -> Result:
         """Replay ``trace`` on ``x`` under guard (see module docstring)."""
+        if not self._seal_ok(trace):
+            self.cache_stats["integrity_violations"] += 1
+            return Result(Status.EXECUTION_ERROR, reason="integrity: cached trace seal mismatch",
+                          costs=ledger.snapshot(), trace_id=trace.trace_id,
+                          provenance=Provenance.REPLAY, diagnostics={"integrity_violation": True})
         if trace.binding != self._binding():
             self.cache_stats["evicted_stale"] += 1
             return Result(Status.EXECUTION_ERROR, reason="stale trace: binding changed",

@@ -27,7 +27,7 @@ from .budget import Ledger
 from .contracts import validate_type
 from .errors import NcpError
 from .registry import Operator, Registry, _resolve
-from .state import IsolationMode, ReadOnlyState, WorkingState
+from .state import IsolationMode, ReadOnlyState, WorkingState, value_digest
 
 
 class ExecutionFault(Exception):
@@ -97,6 +97,7 @@ def execute_action(
     action: Action,
     ledger: Ledger,
     mode: IsolationMode = IsolationMode.TRUSTED,
+    audit_determinism: bool = False,
 ) -> StepOutcome:
     """Execute one non-terminal action against ``state`` without storing
     the result.  Charges the action's cost to ``ledger`` first."""
@@ -136,6 +137,18 @@ def execute_action(
         raise ExecutionFault(
             "operator", f"{op.op_id} produced {type(value).__name__}, declared {op.output_type!r}"
         )
+    if audit_determinism:
+        # Re-run on fresh copies and compare.  Charged as work: an audit is
+        # real computation and must not be free.
+        if not ledger.can_afford_work(cost):
+            raise ExecutionFault("budget", f"determinism audit of {op.op_id} unaffordable")
+        ledger.charge_work(cost)
+        try:
+            again = op.impl(ReadOnlyState(state, IsolationMode.UNTRUSTED), *copy.deepcopy(resolved))
+        except Exception as exc:
+            raise ExecutionFault("security", f"{op.op_id} nondeterministic: re-run raised {exc!r}") from exc
+        if value_digest(again) != value_digest(value):
+            raise ExecutionFault("security", f"{op.op_id} is nondeterministic (re-run differs)")
     if eff is IsolationMode.UNTRUSTED:
         value = copy.deepcopy(value)
     return StepOutcome(value=value, op_id=op.op_id, cost=cost, wall_ms=wall_ms, mode=eff)

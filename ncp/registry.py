@@ -61,6 +61,7 @@ class Operator:
     cost_fn: Callable | None = None
     trusted: bool = True
     role: str | None = None
+    deterministic: bool = True
 
     def signature_text(self) -> str:
         return (
@@ -107,6 +108,10 @@ class Registry:
         ``replace=True``) or the effect is not ``"pure"``.  Several operators
         may implement the same opcode; each legal action names one exactly.
         """
+        if not operator.deterministic:
+            raise ConfigurationError(
+                f"operator {operator.op_id!r}: only deterministic operators are executable"
+            )
         if operator.effect != "pure":
             raise ConfigurationError(
                 f"operator {operator.op_id!r}: only pure operators are executable"

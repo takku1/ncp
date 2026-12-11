@@ -19,7 +19,7 @@ from .contracts import Contract
 from .executor import ExecutionFault, apply_step, execute_action
 from .result import Provenance, Result, Status
 from .trace import Trace
-from .verifier import ContractVerifier, Verifier
+from .verifier import ContractVerifier, Verifier, guarded_verify
 
 _FAULT_STATUS = {"budget": Status.BUDGET_EXCEEDED, "security": Status.SECURITY_VIOLATION}
 
@@ -95,7 +95,8 @@ def run_program(
         legal = runtime.registry.legal_actions(state, contract, led)
         try:
             bound = runtime.bind(action.canonical(), legal)
-            outcome = execute_action(runtime.registry, state, bound, led, runtime.isolation)
+            outcome = execute_action(runtime.registry, state, bound, led, runtime.isolation,
+                                     getattr(runtime, "audit_determinism", False))
         except ExecutionFault as exc:
             return fail(_FAULT_STATUS.get(exc.kind, Status.EXECUTION_ERROR),
                         f"program step not applicable: {exc.reason}")
@@ -119,7 +120,7 @@ def run_program(
         led.charge_verification(runtime.VERIFICATION_COST)
         if not led.commit_allowed():
             return fail(Status.BUDGET_EXCEEDED, "budget exhausted during verification")
-        outcome = ver.verify(x, final, contract)
+        outcome = guarded_verify(ver, x, final, contract)
         if not outcome.accepted:
             return fail(Status.EXECUTION_ERROR, f"program output rejected: {outcome.reason}")
         level = outcome.validation_level

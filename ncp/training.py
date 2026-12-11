@@ -111,7 +111,8 @@ def rollout_demonstrations(
             return demos if ok else []
         ledger.charge_guard(runtime.GUARD_COST)
         try:
-            outcome = execute_action(runtime.registry, state, bound, ledger, runtime.isolation)
+            outcome = execute_action(runtime.registry, state, bound, ledger, runtime.isolation,
+                                     getattr(runtime, "audit_determinism", False))
         except ExecutionFault:
             return []
         apply_step(state, bound, outcome, ledger)

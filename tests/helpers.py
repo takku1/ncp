@@ -4,6 +4,7 @@ are picklable for the process-worker tests)."""
 from __future__ import annotations
 
 from ncp import Budget, Contract, Registry, Runtime
+from ncp.contracts import SOUND
 from ncp.actions import Action, Opcode, Ref
 from ncp.ops import register_all
 
@@ -22,7 +23,8 @@ def make_registry() -> Registry:
 
 def sum_positive_contract(**kw) -> Contract:
     return Contract(input_type=list[int], output_type=int, check=sum_positive_check,
-                    allowed_ops=kw.pop("allowed_ops", SUM_POS_OPS), **kw)
+                    allowed_ops=kw.pop("allowed_ops", SUM_POS_OPS),
+                    validation_level=kw.pop("validation_level", SOUND), **kw)
 
 
 class ScriptedPolicy:

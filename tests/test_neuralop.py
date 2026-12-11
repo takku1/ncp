@@ -26,6 +26,7 @@ def _make_op(budget_steps=24, contract=None):
             output_type=int,
             check=lambda x, y: y == sum(v for v in x if v > 0),
             allowed_ops=frozenset({Opcode.FILTER, Opcode.REDUCE, Opcode.RETURN, Opcode.ABSTAIN}),
+            validation_level="sound",
         )
 
     class DeterministicPolicy:

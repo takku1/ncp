@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 import copy
+from types import MappingProxyType
 import hashlib
 
 
@@ -60,15 +61,21 @@ class OperatorLookup:
     id.  Exposes nothing else of the registry (no registration, no
     enumeration)."""
 
-    __slots__ = ("_by_id",)
+    __slots__ = ("_ops",)
 
     def __init__(self, registry: Any):
-        object.__setattr__(self, "_by_id", getattr(registry, "by_id", None))
+        # Snapshot the (frozen) Operator records into a read-only mapping.
+        # Holding a bound method such as ``registry.by_id`` would leak the
+        # registry itself through ``__self__``.
+        if isinstance(registry, OperatorLookup):
+            ops = object.__getattribute__(registry, "_ops")
+        else:
+            all_ops = getattr(registry, "all_operators", None)
+            ops = MappingProxyType({o.op_id: o for o in all_ops()}) if all_ops else MappingProxyType({})
+        object.__setattr__(self, "_ops", ops)
 
     def by_id(self, op_id: str) -> Any:
-        if self._by_id is None:
-            return None
-        return self._by_id(op_id)
+        return self._ops.get(op_id)
 
     def __setattr__(self, name, value):  # pragma: no cover - defensive
         raise AttributeError("OperatorLookup is read-only")

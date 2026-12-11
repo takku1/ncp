@@ -185,6 +185,56 @@ class Ledger:
         }
 
 
+@dataclass(frozen=True)
+class LedgerReading:
+    """A frozen copy of a ledger's counters, handed to policies.
+
+    A policy is untrusted.  It is told how much budget remains, but it is
+    given no reference -- not even a bound method -- that leads back to
+    the live :class:`Ledger`, so it can neither charge nor refund it.
+    """
+
+    limits: Budget
+    steps_used: int
+    work_used: int
+    verification_used: int
+    policy_calls_used: int
+    memory_peak_bytes: int
+    wall_ms: float
+
+    @classmethod
+    def of(cls, ledger: "Ledger") -> "LedgerReading":
+        return cls(ledger.limits, ledger.steps_used, ledger.work_used, ledger.verification_used,
+                   ledger.policy_calls_used, ledger.memory_peak_bytes, ledger.elapsed_wall_ms())
+
+    def elapsed_wall_ms(self) -> float:
+        return self.wall_ms
+
+    def work_remaining(self) -> int:
+        return max(0, self.limits.work_units - self.work_used)
+
+    def can_afford_work(self, units: int) -> bool:
+        return self.work_used + max(0, int(units)) <= self.limits.work_units
+
+    def can_continue(self) -> bool:
+        lim = self.limits
+        return (self.steps_used < lim.steps and self.work_used < lim.work_units
+                and self.policy_calls_used < lim.policy_calls and self.wall_ms < lim.wall_ms)
+
+    @property
+    def exhausted(self) -> bool:
+        return not self.can_continue()
+
+    def snapshot(self) -> dict:
+        return {"steps_used": self.steps_used, "work_used": self.work_used,
+                "verification_used": self.verification_used,
+                "policy_calls_used": self.policy_calls_used, "wall_ms": round(self.wall_ms, 3),
+                "memory_peak_bytes": self.memory_peak_bytes}
+
+
+LedgerView = LedgerReading.of  # back-compat name
+
+
 def estimate_size(value: Any) -> int:
     try:
         size = sys.getsizeof(value)

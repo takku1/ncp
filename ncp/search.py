@@ -41,7 +41,7 @@ from .executor import ExecutionFault, apply_step, execute_action
 from .program import Program
 from .registry import Registry
 from .state import IsolationMode, WorkingState, value_digest
-from .verifier import ContractVerifier, Verifier
+from .verifier import ContractVerifier, Verifier, guarded_verify
 
 GUARD_COST = 1
 VERIFICATION_COST = 2
@@ -238,7 +238,7 @@ def find_witness(
     """Evaluator-side: is there a program the contract accepts on ``x``?"""
     ver = verifier or ContractVerifier()
     return enumerate_programs(
-        registry, contract, [x], lambda i, v: ver.verify(x, v, contract).accepted, limits, ledger
+        registry, contract, [x], lambda i, v: guarded_verify(ver, x, v, contract).accepted, limits, ledger
     )
 
 

@@ -8,7 +8,7 @@ value = positive_sum([-2, 4, 0, 7])   # a neural operation, called like a functi
 
 A policy picks executable operations one at a time, observes each intermediate result, and decides what to do next. Execution happens inside an explicit **contract** (types plus an acceptance check) and **budget** (steps, work, wall time, memory, policy calls). The contract decides whether a value is accepted, never the policy. Unlike a coding agent, NCP never writes a program up front.
 
-> **Status: v0.3.1, research prototype.** The execution engine, evaluator and baselines are implemented and tested (142 tests). A behaviour-cloned neural policy exists and is benchmarked, but **no advantage over ordinary program synthesis has been shown**. Current state: [`docs/STATUS.md`](docs/STATUS.md). Measured results: [`docs/current/benchmarks/RESULTS.md`](docs/current/benchmarks/RESULTS.md).
+> **Status: v0.3.1, research prototype.** The execution engine, evaluator and baselines are implemented and tested (187 tests, including 45 attack tests). A behaviour-cloned neural policy exists and is benchmarked, but **no advantage over ordinary program synthesis has been shown**. Current state: [`docs/STATUS.md`](docs/STATUS.md). Measured results: [`docs/current/benchmarks/RESULTS.md`](docs/current/benchmarks/RESULTS.md).
 
 ## Install
 

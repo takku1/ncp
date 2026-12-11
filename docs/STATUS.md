@@ -3,7 +3,7 @@
 **Last Updated:** 2026-12-11
 
 ## Current Phase
-v0.3.1 (correctness and experimental integrity) is done and pushed. Now in progress: security hardening as a falsifiable design (`docs/current/SECURITY.md`), then M2.
+v0.3.2 security hardening (falsifiable design, `docs/current/SECURITY.md`) is done: 45 attack tests; 16/16 kernel mutants killed; 187 tests. Next: M2 (library learning and the definition-time intent compiler).
 
 ## Active Focus
 - An adversarial test suite: a compromised controller, poisoned cache, tampered traces, nondeterministic operators, resource abuse. Every claim in SECURITY.md has an attack test.
